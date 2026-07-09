@@ -1,0 +1,1358 @@
+<?php
+require 'db.php';
+
+// --- PHP LOGIC FOR JOURNAL ACTIONS (SAVE, UPDATE, DELETE) ---
+
+// --- UTILITY FUNCTION (Ensure this is at the very top of your file!) ---
+function close_statement_if_exists(&$stmt) {
+    if ($stmt && $stmt instanceof mysqli_stmt) {
+        $stmt->close();
+    }
+}
+/**
+ * Calculates and saves the awarded points for all authors of a given journal.
+ */
+function calculate_and_save_journal_points($conn, $journal_id, $indexing) {
+    // 1. Determine Base Points
+    $base_points = 0;
+    if (in_array($indexing, ['WoS', 'SCI'])) {
+        $base_points = 15;
+    } elseif (in_array($indexing, ['ESCI', 'Scopus'])) {
+        $base_points = 10;
+    } else {
+        return; // No points for unknown indexing
+    }
+
+    // 2. Count Total Sharers (RIT Authors who agreed to split)
+    $sql_sharers = "SELECT COUNT(*) AS total_sharers FROM journal_authors WHERE journal_id = ? AND is_score_split = 1";
+    $stmt_s = $conn->prepare($sql_sharers);
+    if ($stmt_s === false) { return; }
+    $stmt_s->bind_param("i", $journal_id);
+    $stmt_s->execute();
+    $res_s = $stmt_s->get_result();
+    $sharer_row = $res_s->fetch_assoc();
+    $total_sharers = max(1, $sharer_row['total_sharers']); // Use max(1, count) to prevent division by zero
+
+    $points_per_sharer = $base_points / $total_sharers;
+
+    // 3. Update points_awarded for ALL sharers
+    $sql_update_sharers = "UPDATE journal_authors SET points_awarded = ? WHERE journal_id = ? AND is_score_split = 1";
+    $stmt_u_sharers = $conn->prepare($sql_update_sharers);
+    if ($stmt_u_sharers === false) { return; }
+    $stmt_u_sharers->bind_param("di", $points_per_sharer, $journal_id);
+    $stmt_u_sharers->execute();
+    close_statement_if_exists($stmt_u_sharers);
+
+    // 4. Update points_awarded to 0 for NON-sharers (RIT Authors who did NOT agree to split)
+    $zero_points = 0.00;
+    $sql_update_non_sharers = "UPDATE journal_authors SET points_awarded = ? WHERE journal_id = ? AND is_score_split = 0";
+    $stmt_u_non_sharers = $conn->prepare($sql_update_non_sharers);
+    if ($stmt_u_non_sharers === false) { return; }
+    $stmt_u_non_sharers->bind_param("di", $zero_points, $journal_id);
+    $stmt_u_non_sharers->execute();
+    close_statement_if_exists($stmt_u_non_sharers);
+}
+/**
+ * Calculates and saves book chapter points for all authors of a specific chapter.
+ * Scoring: Scopus=5, ISBN=3. Points are split among sharers (is_score_split = 1).
+ */
+function calculate_and_save_book_chapter_points($conn, $book_chapter_id, $indexing_type) {
+    
+    // 1. Determine Base Points
+    $base_points = 0;
+    if ($indexing_type === 'Scopus') {
+        $base_points = 5;
+    } elseif ($indexing_type === 'ISBN') {
+        $base_points = 3;
+    } else {
+        return; // No points for unknown indexing
+    }
+
+    // 2. Count Total Sharers (RIT Authors who agreed to split)
+    $sql_sharers = "SELECT COUNT(*) AS total_sharers FROM book_chapter_authors WHERE book_chapter_id = ? AND is_score_split = 1";
+    $stmt_s = $conn->prepare($sql_sharers);
+    if ($stmt_s === false) { return; }
+    $stmt_s->bind_param("i", $book_chapter_id);
+    $stmt_s->execute();
+    $res_s = $stmt_s->get_result();
+    $sharer_row = $res_s->fetch_assoc();
+    // Use max(1, count) to prevent division by zero
+    $total_sharers = max(1, $sharer_row['total_sharers']); 
+
+    $points_per_sharer = $base_points / $total_sharers;
+
+    // 3. Update points_awarded for ALL sharers
+    $sql_update_sharers = "UPDATE book_chapter_authors SET points_awarded = ? WHERE book_chapter_id = ? AND is_score_split = 1";
+    $stmt_u_sharers = $conn->prepare($sql_update_sharers);
+    if ($stmt_u_sharers === false) { return; }
+    // Using 'd' for points_per_sharer (double/float) and 'i' for ID (integer)
+    $stmt_u_sharers->bind_param("di", $points_per_sharer, $book_chapter_id);
+    $stmt_u_sharers->execute();
+    $stmt_u_sharers->close(); 
+
+    // 4. Update points_awarded to 0 for NON-sharers
+    $zero_points = 0.00;
+    $sql_update_non_sharers = "UPDATE book_chapter_authors SET points_awarded = ? WHERE book_chapter_id = ? AND is_score_split = 0";
+    $stmt_u_non_sharers = $conn->prepare($sql_update_non_sharers);
+    if ($stmt_u_non_sharers === false) { return; }
+    $stmt_u_non_sharers->bind_param("di", $zero_points, $book_chapter_id);
+    $stmt_u_non_sharers->execute();
+    $stmt_u_non_sharers->close();
+}
+
+// ACTION 1: SAVE A NEW JOURNAL
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['save_new_journal'])) {
+    
+    // Retrieve variables from POST
+    $faculty_id = $_POST['faculty_id']; 
+    $doi = $_POST['doi'];
+    // ... other variables ...
+
+    // 💥 STEP 1: Fetch the Department ID of the submitting faculty
+    $sql_dept = "SELECT department FROM faculty WHERE faculty_id = ?";
+    $stmt_dept = $conn->prepare($sql_dept);
+    if ($stmt_dept === false) { die('Error preparing department query: ' . $conn->error); }
+    $stmt_dept->bind_param("s", $faculty_id); 
+    $stmt_dept->execute();
+    $result_dept = $stmt_dept->get_result();
+    $faculty_dept_row = $result_dept->fetch_assoc();
+
+    if (!$faculty_dept_row) {
+        die("Error: Faculty ID not found in the faculty table.");
+    }
+
+    $submitting_department = $faculty_dept_row['department']; 
+    close_statement_if_exists($stmt_dept);
+
+    // 💥 STEP 2: UNIQUE CHECK (using $doi and $submitting_department)
+    $sql_check = "SELECT j.id 
+                  FROM journals j
+                  INNER JOIN faculty f ON j.faculty_id = f.faculty_id
+                  WHERE j.doi = ? 
+                  AND f.department = ?";
+                  
+    $stmt_check = $conn->prepare($sql_check);
+    if ($stmt_check === false) { die('Error preparing unique check query: ' . $conn->error); }
+$stmt_check->bind_param("ss", $_POST['doi'], $submitting_department); 
+$stmt_check->execute();
+$result_check = $stmt_check->get_result();
+    if ($result_check->num_rows > 0) {
+    // A record with this DOI already exists for this department
+    die("Error: This journal (based on DOI) has already been entered by a faculty member in the same department (" . $submitting_department . ").");
+}
+     close_statement_if_exists($stmt_check);
+    
+    // 💥 MODIFIED: ALL POST FIELDS ARE NOW REQUIRED
+    $required_fields = [
+        'faculty_id', 'title', 'journal_name', 'publication_year', 
+        'indexing', 'volume', 'issue', 'page_numbers', 
+        'doi', 'no_of_authors', 'no_of_rit_authors' 
+    ];
+    
+    // Check for missing keys or keys that are present but empty (handles most fields)
+    if (array_filter(array_intersect_key($_POST, array_flip($required_fields)), function($value) { return empty($value); })) {
+        die("Error: Please fill all text and numerical fields.");
+    }
+
+    // ------------------------------------------------------------------
+    // 💥 File Upload Validation (Mandatory proof_filepath)
+    // ------------------------------------------------------------------
+    if (!isset($_FILES['no_objection_proof']) || $_FILES['no_objection_proof']['error'] !== UPLOAD_ERR_OK) {
+        die("Error: The Document/Proof file is required for new entries.");
+    }
+    
+    // Initialize Variables (No longer need the !empty() ternary checks)
+    $doi = $_POST['doi']; 
+    $volume = $_POST['volume'];
+    $issue = $_POST['issue'];
+    $pages = $_POST['page_numbers'];
+    
+
+    // ------------------------------------------------------------------
+    // 💥 ADDED: Validation for REQUIRED Document/Proof
+    // ------------------------------------------------------------------
+    if (!isset($_FILES['no_objection_proof']) || $_FILES['no_objection_proof']['error'] !== UPLOAD_ERR_OK) {
+        die("Error: The Document/Proof file is required.");
+    }
+    
+    $proof_filepath = null;
+    
+    // The file upload block now only runs if the file is successfully uploaded (validated above)
+    // Removed the 'if' condition around the file handling block as it's now mandatory.
+    $upload_dir = 'uploads/journals/';
+    if (!is_dir($upload_dir)) { mkdir($upload_dir, 0755, true); }
+    $file_name = uniqid() . '-' . basename($_FILES["no_objection_proof"]["name"]);
+    $target_file = $upload_dir . $file_name;
+    
+    if (move_uploaded_file($_FILES["no_objection_proof"]["tmp_name"], $target_file)) {
+        $proof_filepath = $target_file;
+    } else {
+         die("Error: Failed to move uploaded file.");
+    }
+
+
+    // ------------------------------------------------------------------
+    // Database Insertion (No change needed here, bind string is correct)
+    // ------------------------------------------------------------------
+    $sql_journal = "INSERT INTO journals (faculty_id, title, journal_name, publication_year, indexing, volume, issue, page_numbers, doi, no_of_authors, no_of_rit_authors, proof_filepath) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    $stmt_journal = $conn->prepare($sql_journal);
+    
+    if ($stmt_journal === false) { 
+        die('Error preparing SQL statement for journal save: ' . $conn->error); 
+    }
+    
+    // BIND STRING: 12 characters (sssisssssiis) matching 12 placeholders
+    $stmt_journal->bind_param(
+        "sssisssssiis", // This bind string is now correct for your data types
+        $_POST['faculty_id'], 
+        $_POST['title'], 
+        $_POST['journal_name'], 
+        $_POST['publication_year'], 
+        $_POST['indexing'], 
+        $volume, 
+        $issue, 
+        $pages, 
+        $doi, // Now guaranteed to have a value (string)
+        $_POST['no_of_authors'], 
+        $_POST['no_of_rit_authors'], 
+        $proof_filepath // Now guaranteed to have a path if file moved successfully
+    );
+
+    if ($stmt_journal->execute()) {
+    $journal_id = $conn->insert_id;
+    $author_input_name = isset($_POST['rit_author_id']) ? 'rit_author_id' : 'rit_author_name';
+    
+    if (isset($_POST[$author_input_name]) && is_array($_POST[$author_input_name])) {
+        $sql_author = "INSERT INTO journal_authors (journal_id, rit_faculty_id, is_score_split, is_supervisor) VALUES (?, ?, ?, ?)";
+        $stmt_author = $conn->prepare($sql_author);
+        
+        if ($stmt_author === false) { die('Error preparing author save: ' . $conn->error); } 
+        
+        foreach ($_POST[$author_input_name] as $index => $author_id) { // $author_id here must be the Faculty ID
+            if (!empty($author_id)) {
+                $is_split = in_array($index, array_keys($_POST['is_score_split'] ?? [])) ? 1 : 0;
+                $is_supervisor = in_array($index, array_keys($_POST['is_supervisor'] ?? [])) ? 1 : 0; 
+                
+                // Binding: i (int), s (string-Faculty ID), i (int), i (int)
+                $stmt_author->bind_param("isii", $journal_id, $author_id, $is_split, $is_supervisor); 
+                $stmt_author->execute();
+            }
+        }
+        close_statement_if_exists($stmt_author);
+    }
+
+    // 💥 NEW: Calculate and save points for all authors of this newly inserted journal
+    // This function must be defined elsewhere in your script.
+    if (isset($_POST['indexing'])) {
+        calculate_and_save_journal_points($conn, $journal_id, $_POST['indexing']);
+    }
+
+    // Redirect after successful save and calculation
+    header("Location: display1.php?status=saved&faculty_id=" . urlencode($_POST['faculty_id']));
+    exit(); // Always use exit() after header("Location: ...")
+} else {
+        echo "Error saving journal: " . $stmt_journal->error;
+    }
+    close_statement_if_exists($stmt_journal);
+}
+
+// ACTION 2: UPDATE AN EXISTING JOURNAL
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_journal'])) {
+    
+    
+    // Check for mandatory ID first
+    if (empty($_POST['journal_id'])) die("Required fields are missing for update.");
+    
+    $journal_id = $_POST['journal_id'];
+
+    // 💥 MODIFIED: ALL POST FIELDS ARE NOW REQUIRED
+    $required_fields = [
+        'faculty_id', 'title', 'journal_name', 'publication_year', 
+        'indexing', 'volume', 'issue', 'page_numbers', 
+        'doi', 'no_of_authors', 'no_of_rit_authors'
+    ];
+
+    // Check for missing keys or keys that are present but empty
+    if (array_filter(array_intersect_key($_POST, array_flip($required_fields)), function($value) { return empty($value); })) {
+        die("Error: Please fill all required fields before updating.");
+    }
+    
+    // Initialize Variables (No longer need the !empty() ternary checks)
+    $volume = $_POST['volume'];
+    $issue = $_POST['issue'];
+    $pages = $_POST['page_numbers'];
+    $doi = $_POST['doi']; 
+    
+    // NOTE ON DOCUMENT FIELD: 
+    // The proof/document field logic is more complex on an UPDATE
+    // because you generally don't require the user to re-upload the file.
+    // The SQL doesn't currently include 'proof_filepath', so if you need to update it,
+    // you'd need to add that logic and potentially validate a new upload if the user provides one.
+    // For now, only DOI and the standard fields are validated.
+
+    $sql = "UPDATE journals SET faculty_id = ?, title = ?, journal_name = ?, publication_year = ?, indexing = ?, volume = ?, issue = ?, page_numbers = ?, doi = ?, no_of_authors = ?, no_of_rit_authors = ? WHERE id = ?";
+    $stmt = $conn->prepare($sql);
+    
+    if ($stmt === false) { 
+        die('Error preparing SQL statement for journal update: ' . $conn->error); 
+    }
+    
+    // BIND STRING: 12 characters (sssisssssiis) matching 12 placeholders
+    $stmt->bind_param("sssisssssiis", 
+        $_POST['faculty_id'], 
+        $_POST['title'], 
+        $_POST['journal_name'], 
+        $_POST['publication_year'], 
+        $_POST['indexing'], 
+        $volume, 
+        $issue, 
+        $pages, 
+        $doi, // Now guaranteed to have a value (string)
+        $_POST['no_of_authors'], 
+        $_POST['no_of_rit_authors'], 
+        $journal_id
+    );
+    
+    if ($stmt->execute()) {
+        // Delete and re-insert authors
+        $stmt_delete_authors = $conn->prepare("DELETE FROM journal_authors WHERE journal_id = ?");
+        if ($stmt_delete_authors === false) { die('Error preparing author delete: ' . $conn->error); } 
+        $stmt_delete_authors->bind_param("i", $journal_id);
+        $stmt_delete_authors->execute();
+        close_statement_if_exists($stmt_delete_authors);
+
+        // 💥 CORRECTED AUTHOR INSERTION LOGIC (Uses rit_faculty_id and is_supervisor)
+        $author_input_name = isset($_POST['rit_author_id']) ? 'rit_author_id' : 'rit_author_name';
+
+        if (isset($_POST[$author_input_name]) && is_array($_POST[$author_input_name])) {
+            $sql_author = "INSERT INTO journal_authors (journal_id, rit_faculty_id, is_score_split, is_supervisor) VALUES (?, ?, ?, ?)";
+            $stmt_author = $conn->prepare($sql_author);
+            if ($stmt_author === false) { die('Error preparing author insert: ' . $conn->error); } 
+            
+            foreach ($_POST[$author_input_name] as $index => $author_id) { // $author_id here must be the Faculty ID
+                if (!empty($author_id)) {
+                    $is_split = in_array($index, array_keys($_POST['is_score_split'] ?? [])) ? 1 : 0;
+                    $is_supervisor = in_array($index, array_keys($_POST['is_supervisor'] ?? [])) ? 1 : 0; 
+                    
+                    // Binding: i (int), s (string-Faculty ID), i (int), i (int)
+                    $stmt_author->bind_param("isii", $journal_id, $author_id, $is_split, $is_supervisor); 
+                    $stmt_author->execute();
+                }
+            }
+            close_statement_if_exists($stmt_author);
+        }
+        
+        calculate_and_save_journal_points($conn, $journal_id, $_POST['indexing']);
+    
+    header("Location: display1.php?status=updated&faculty_id=" . $_POST['faculty_id']);
+    exit();
+}
+     else {
+        echo "Error updating journal: " . $stmt->error;
+    }
+    close_statement_if_exists($stmt);
+}
+// ACTION 3: DELETE A JOURNAL
+if (isset($_GET['action']) && $_GET['action'] == 'delete_journal' && isset($_GET['id'])) {
+    $id_to_delete = $_GET['id'];
+    $faculty_id_redirect = $_GET['faculty_id'] ?? '';
+    $stmt_authors = $conn->prepare("DELETE FROM journal_authors WHERE journal_id = ?");
+    $stmt_authors->bind_param("i", $id_to_delete);
+    $stmt_authors->execute();
+    $stmt_journal = $conn->prepare("DELETE FROM journals WHERE id = ?");
+    $stmt_journal->bind_param("i", $id_to_delete);
+    $stmt_journal->execute();
+    header("Location: display1.php?status=deleted&faculty_id=" . $faculty_id_redirect);
+    exit();
+}
+
+// --- NEW PHP LOGIC FOR BOOK CHAPTERS ---
+// ACTION 4: SAVE A NEW BOOK CHAPTER
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['save_new_book_chapter'])) {
+    
+    // --- 0. Initial Validation (Keep your existing validation logic) ---
+    $required_fields = ['faculty_id', 'chapter_title', 'book_title', 'publication_year', 'indexing_type', 'no_of_authors', 'no_of_rit_authors_book'];
+    
+    // Improved validation for completeness and safety (ensures all fields are set AND not empty)
+    $all_required_present = true;
+    foreach ($required_fields as $field) {
+        if (!isset($_POST[$field]) || empty($_POST[$field])) {
+            $all_required_present = false;
+            break;
+        }
+    }
+    
+    if (!$all_required_present) {
+        die("Error: Please fill all required fields.");
+    }
+
+    // --- 1. Fetch Submitting Faculty Department ---
+    $faculty_id = $_POST['faculty_id']; 
+    $sql_dept = "SELECT department FROM faculty WHERE faculty_id = ?";
+    $stmt_dept = $conn->prepare($sql_dept);
+    
+    if ($stmt_dept === false) { die('Error preparing department query: ' . $conn->error); }
+    $stmt_dept->bind_param("s", $faculty_id); 
+    $stmt_dept->execute();
+    $result_dept = $stmt_dept->get_result();
+    $faculty_dept_row = $result_dept->fetch_assoc();
+
+    if (!$faculty_dept_row) {
+        die("Error: Faculty ID not found in the faculty table.");
+    }
+
+    $submitting_department = $faculty_dept_row['department']; 
+    $stmt_dept->close(); // Close the department statement
+
+    // --- 2. Determine Optional/Nullable Fields ---
+    $isbn = !empty($_POST['isbn']) ? $_POST['isbn'] : null;
+    $publisher = !empty($_POST['publisher']) ? $_POST['publisher'] : null;
+
+    // --- 3. UNIQUE CHECK: ISBN + Department ---
+    if (!empty($isbn)) {
+        // Query looks for any existing book chapter where the ISBN matches AND the submitting faculty's department matches.
+        $sql_check = "SELECT bc.id 
+                      FROM book_chapters bc
+                      INNER JOIN faculty f ON bc.faculty_id = f.faculty_id
+                      WHERE bc.isbn = ? 
+                      AND f.department = ?";
+            
+        $stmt_check = $conn->prepare($sql_check);
+        if ($stmt_check === false) { die('Error preparing book check query: ' . $conn->error); }
+        
+        $stmt_check->bind_param("ss", $isbn, $submitting_department); 
+        $stmt_check->execute();
+        $result_check = $stmt_check->get_result();
+
+        if ($result_check->num_rows > 0) {
+            $stmt_check->close(); // Close before dying
+            die("Error: This book (based on ISBN) has already been entered by a faculty member in the same department (" . $submitting_department . ").");
+        }
+
+        $stmt_check->close();
+    } 
+    // If ISBN is empty, we proceed without the check.
+
+    // --- 4. File Upload Logic ---
+    $proof_filepath = null;
+    if (isset($_FILES['book_proof_file']) && $_FILES['book_proof_file']['error'] == 0) {
+        $upload_dir = 'uploads/book_chapters/';
+        if (!is_dir($upload_dir)) { mkdir($upload_dir, 0755, true); }
+        $file_name = uniqid() . '-' . basename($_FILES["book_proof_file"]["name"]);
+        $target_file = $upload_dir . $file_name;
+        if (move_uploaded_file($_FILES["book_proof_file"]["tmp_name"], $target_file)) {
+            $proof_filepath = $target_file;
+        }
+    }
+
+    // --- 5. Main Book Chapter Insertion ---
+    $sql_chapter = "INSERT INTO book_chapters (faculty_id, chapter_title, book_title, publisher, publication_year, indexing_type, isbn, no_of_authors, no_of_rit_authors, proof_filepath) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    $stmt_chapter = $conn->prepare($sql_chapter);
+    
+    // Bind string: ssssisiiis (String, String, String, String, Integer, String, String, Integer, Integer, String)
+    $stmt_chapter->bind_param("ssssisiiis", 
+        $_POST['faculty_id'], 
+        $_POST['chapter_title'], 
+        $_POST['book_title'], 
+        $publisher, 
+        $_POST['publication_year'], 
+        $_POST['indexing_type'], 
+        $isbn, 
+        $_POST['no_of_authors'], 
+        $_POST['no_of_rit_authors_book'], 
+        $proof_filepath
+    );
+
+    if ($stmt_chapter->execute()) {
+        $book_chapter_id = $conn->insert_id;
+        $authors_inserted = false; // Flag to track if any authors were successfully inserted
+
+        // --- 6. Book Chapter Author Insertion (MODIFIED) ---
+        // Checks for the array of Faculty IDs
+        if (isset($_POST['rit_faculty_id_book']) && is_array($_POST['rit_faculty_id_book'])) {
+            
+            // NEW SQL: Insert book_chapter_id, rit_faculty_id, is_score_split, and is_supervisor
+            $sql_author = "INSERT INTO book_chapter_authors (book_chapter_id, rit_faculty_id, is_score_split, is_supervisor) VALUES (?, ?, ?, ?)";
+            $stmt_author = $conn->prepare($sql_author);
+            
+            if ($stmt_author === false) { die('Error preparing author save: ' . $conn->error); }
+            
+            foreach ($_POST['rit_faculty_id_book'] as $index => $faculty_id) {
+                if (!empty($faculty_id)) {
+                    // Correctly check 'score_split_book' and 'supervisor_book' arrays using the index
+                    $is_split = in_array($index, $_POST['score_split_book'] ?? []) ? 1 : 0;
+                    $is_supervisor = in_array($index, $_POST['supervisor_book'] ?? []) ? 1 : 0; 
+                    
+                    $stmt_author->bind_param("isii", $book_chapter_id, $faculty_id, $is_split, $is_supervisor); 
+                    if ($stmt_author->execute()) {
+                        $authors_inserted = true; // Set flag if insertion was successful
+                    }
+                }
+            }
+            $stmt_author->close();
+        }
+        
+        // --- 7. Point Calculation and Save (CONDITIONAL) ---
+        // ONLY calculate points if at least one author was successfully inserted.
+        if ($authors_inserted && isset($_POST['indexing_type'])) {
+            calculate_and_save_book_chapter_points($conn, $book_chapter_id, $_POST['indexing_type']);
+        }
+        
+        // --- 8. Success Redirection ---
+        header("Location: display1.php?status=saved_chapter&faculty_id=" . urlencode($_POST['faculty_id']));
+        exit();
+    } else {
+        echo "Error saving book chapter: " . $stmt_chapter->error;
+    }
+    
+    $stmt_chapter->close();
+}
+// ACTION 5: UPDATE AN EXISTING BOOK CHAPTER
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_book_chapter'])) {
+    
+    // --- 0. Initial Validation ---
+    if (empty($_POST['book_chapter_id'])) {
+        die("Error: Book Chapter ID is missing for the update.");
+    }
+    $book_chapter_id = $_POST['book_chapter_id'];
+
+    $required_fields = ['faculty_id', 'chapter_title', 'book_title', 'publication_year', 'indexing_type', 'no_of_authors', 'no_of_rit_authors_book'];
+    foreach ($required_fields as $field) {
+        if (!isset($_POST[$field]) || empty($_POST[$field])) {
+            die("Error: Please fill all required fields for the update.");
+        }
+    }
+
+    // --- 1. Handle Optional Fields and File Upload ---
+    $isbn = !empty($_POST['isbn']) ? $_POST['isbn'] : null;
+    $publisher = !empty($_POST['publisher']) ? $_POST['publisher'] : null;
+    
+    // NOTE: File upload on update is optional. This example doesn't handle re-uploading a file.
+    // You would need to add logic to check $_FILES if you want to allow changing the proof file.
+
+    // --- 2. Main Book Chapter Update Query ---
+    $sql_update = "UPDATE book_chapters SET 
+                    faculty_id = ?, 
+                    chapter_title = ?, 
+                    book_title = ?, 
+                    publisher = ?, 
+                    publication_year = ?, 
+                    indexing_type = ?, 
+                    isbn = ?, 
+                    no_of_authors = ?, 
+                    no_of_rit_authors = ? 
+                   WHERE id = ?";
+    
+    $stmt_update = $conn->prepare($sql_update);
+    if ($stmt_update === false) {
+        die('Error preparing book chapter update query: ' . $conn->error);
+    }
+    
+    // Bind parameters: s, s, s, s, i, s, s, i, i, i
+    $stmt_update->bind_param("ssssisiiis",
+        $_POST['faculty_id'],
+        $_POST['chapter_title'],
+        $_POST['book_title'],
+        $publisher,
+        $_POST['publication_year'],
+        $_POST['indexing_type'],
+        $isbn,
+        $_POST['no_of_authors'],
+        $_POST['no_of_rit_authors_book'],
+        $book_chapter_id
+    );
+
+    if ($stmt_update->execute()) {
+        // --- 3. Delete and Re-insert Authors ---
+        $stmt_delete_authors = $conn->prepare("DELETE FROM book_chapter_authors WHERE book_chapter_id = ?");
+        $stmt_delete_authors->bind_param("i", $book_chapter_id);
+        $stmt_delete_authors->execute();
+        $stmt_delete_authors->close();
+
+        // --- 4. Re-insert RIT Authors ---
+        if (isset($_POST['rit_faculty_id_book']) && is_array($_POST['rit_faculty_id_book'])) {
+            $sql_author = "INSERT INTO book_chapter_authors (book_chapter_id, rit_faculty_id, is_score_split, is_supervisor) VALUES (?, ?, ?, ?)";
+            $stmt_author = $conn->prepare($sql_author);
+            
+            if ($stmt_author === false) { die('Error preparing author insert on update: ' . $conn->error); }
+
+            foreach ($_POST['rit_faculty_id_book'] as $index => $faculty_id) {
+                if (!empty($faculty_id)) {
+                    // Correctly check the checkbox arrays
+                    $is_split = isset($_POST['score_split_book'][$index]) ? 1 : 0;
+                    $is_supervisor = isset($_POST['supervisor_book'][$index]) ? 1 : 0;
+
+                    $stmt_author->bind_param("isii", $book_chapter_id, $faculty_id, $is_split, $is_supervisor);
+                    $stmt_author->execute();
+                }
+            }
+            $stmt_author->close();
+        }
+
+        // --- 5. Recalculate Points ---
+        calculate_and_save_book_chapter_points($conn, $book_chapter_id, $_POST['indexing_type']);
+        
+        // --- 6. Redirect ---
+        header("Location: display1.php?status=updated_chapter&faculty_id=" . urlencode($_POST['faculty_id']));
+        exit();
+
+    } else {
+        echo "Error updating book chapter: " . $stmt_update->error;
+    }
+    $stmt_update->close();
+}
+// ACTION 6: DELETE A BOOK CHAPTER
+if (isset($_GET['action']) && $_GET['action'] == 'delete_book_chapter' && isset($_GET['id'])) {
+    $id_to_delete = $_GET['id'];
+    $faculty_id_redirect = $_GET['faculty_id'] ?? '';
+    
+    // 💥 STEP 1: Identify all RIT authors BEFORE deleting records (CRITICAL)
+    $authors_to_update = [];
+    $sql_fetch_authors = "SELECT rit_faculty_id FROM book_chapter_authors WHERE book_chapter_id = ?";
+    $stmt_fetch = $conn->prepare($sql_fetch_authors);
+    $stmt_fetch->bind_param("i", $id_to_delete);
+    $stmt_fetch->execute();
+    $result_fetch = $stmt_fetch->get_result();
+    
+    while ($row = $result_fetch->fetch_assoc()) {
+        if (!empty($row['rit_faculty_id'])) {
+            $authors_to_update[] = $row['rit_faculty_id'];
+        }
+    }
+    $stmt_fetch->close();
+
+    // STEP 2: Delete associated authors (Existing Logic)
+    $stmt_authors = $conn->prepare("DELETE FROM book_chapter_authors WHERE book_chapter_id = ?");
+    $stmt_authors->bind_param("i", $id_to_delete);
+    $stmt_authors->execute();
+    $stmt_authors->close();
+    
+    // STEP 3: Delete main book chapter record (Existing Logic)
+    $stmt_chapter = $conn->prepare("DELETE FROM book_chapters WHERE id = ?");
+    $stmt_chapter->bind_param("i", $id_to_delete);
+    $stmt_chapter->execute();
+    $stmt_chapter->close();
+    
+    // 💥 STEP 4: Trigger Total Score Recalculation for Affected Authors
+    // This calls the function (which you must implement) to update the overall score
+    // for all faculty members who were authors on the deleted chapter.
+    $unique_authors = array_unique($authors_to_update);
+    
+    foreach ($unique_authors as $rit_faculty_id) {
+        // Assuming you have a function to recalculate and update the overall score
+        // based on the total points_awarded in the book_chapter_authors table.
+        // You MUST ensure this function exists and is accessible.
+        // Example: recalculate_faculty_total_book_points($conn, $rit_faculty_id); 
+    }
+    
+    // STEP 5: Redirect
+    header("Location: display1.php?status=deleted_chapter&faculty_id=" . urlencode($faculty_id_redirect));
+    exit();
+}
+
+// --- NEW PHP LOGIC FOR SCOPUS CITATIONS ---
+
+// ACTION 7: SAVE A NEW SCOPUS CITATION
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['save_scopus_citation'])) {
+    $required_fields = ['faculty_id', 'citation_link', 'citation_count'];
+    if (count(array_filter(array_intersect_key($_POST, array_flip($required_fields)))) != count($required_fields)) {
+        die("Error: Please fill all required fields.");
+    }
+    
+    $sql = "INSERT INTO scopus_citations (faculty_id, citation_link, citation_count) VALUES (?, ?, ?)";
+    $stmt = $conn->prepare($sql);
+    $stmt->bind_param("ssi", $_POST['faculty_id'], $_POST['citation_link'], $_POST['citation_count']);
+
+    if ($stmt->execute()) {
+        header("Location: display1.php?status=saved_citation&faculty_id=" . urlencode($_POST['faculty_id']));
+        exit();
+    } else {
+        echo "Error saving citation: " . $stmt->error;
+    }
+}
+
+// ACTION 8: UPDATE A SCOPUS CITATION
+if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_scopus_citation'])) {
+    if (empty($_POST['scopus_id'])) die("Required fields are missing for update.");
+    
+    $scopus_id = $_POST['scopus_id'];
+
+    $sql = "UPDATE scopus_citations SET faculty_id = ?, citation_link = ?, citation_count = ? WHERE id = ?";
+    $stmt = $conn->prepare($sql);
+    $stmt->bind_param("ssii", $_POST['faculty_id'], $_POST['citation_link'], $_POST['citation_count'], $scopus_id);
+
+    if ($stmt->execute()) {
+        header("Location: display1.php?status=updated_citation&faculty_id=" . urlencode($_POST['faculty_id']));
+        exit();
+    } else {
+        echo "Error updating citation: " . $stmt->error;
+    }
+}
+// ACTION 9: DELETE A SCOPUS CITATION
+if (isset($_GET['action']) && $_GET['action'] == 'delete_scopus_citation' && isset($_GET['id'])) {
+    $id_to_delete = $_GET['id'];
+    $faculty_id_redirect = $_GET['faculty_id'] ?? '';
+    
+    $stmt = $conn->prepare("DELETE FROM scopus_citations WHERE id = ?");
+    $stmt->bind_param("i", $id_to_delete);
+    $stmt->execute();
+    
+    header("Location: display1.php?status=deleted_citation&faculty_id=" . urlencode($faculty_id_redirect));
+    exit();
+}
+// Fetch data for the edit forms
+$action = $_GET['action'] ?? 'view';
+$journal_to_edit = null;
+
+if ($action == 'edit_journal' && isset($_GET['id'])) {
+    $journal_id = $_GET['id'];
+    
+    // 1. Fetch main journal details
+    $stmt = $conn->prepare("SELECT * FROM journals WHERE id = ?");
+    if ($stmt === false) { die('Error preparing journal fetch: ' . $conn->error); }
+    $stmt->bind_param("i", $journal_id);
+    $stmt->execute();
+    $journal_to_edit = $stmt->get_result()->fetch_assoc();
+    // Use the utility function to close statement
+    close_statement_if_exists($stmt); 
+
+    if ($journal_to_edit) {
+        // 2. Fetch author details using JOIN (Matching NEW table structure)
+        // We join journal_authors (ja) with faculty (f) to get the author's name
+        $authors_stmt = $conn->prepare("
+            SELECT 
+                ja.rit_faculty_id,
+                f.name AS author_name,
+                ja.is_score_split,
+                ja.is_supervisor
+            FROM journal_authors ja
+            JOIN faculty f ON ja.rit_faculty_id = f.faculty_id
+            WHERE ja.journal_id = ?
+        ");
+
+        if ($authors_stmt === false) { die('Error preparing author fetch: ' . $conn->error); }
+        $authors_stmt->bind_param("i", $journal_id);
+        $authors_stmt->execute();
+        $authors_result = $authors_stmt->get_result();
+
+        $journal_to_edit['authors'] = [];
+        while ($author_row = $authors_result->fetch_assoc()) {
+            // This structure includes the name (author_name) for your JS and the ID for PHP logic
+            $journal_to_edit['authors'][] = $author_row;
+        }
+        close_statement_if_exists($authors_stmt);
+    }
+}
+
+$book_chapter_to_edit = null;
+if ($action == 'edit_book_chapter' && isset($_GET['id'])) {
+    $chapter_id = $_GET['id'];
+    
+    // 1. Fetch main book chapter details
+    $stmt = $conn->prepare("SELECT * FROM book_chapters WHERE id = ?");
+    $stmt->bind_param("i", $chapter_id);
+    $stmt->execute();
+    $book_chapter_to_edit = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    // 2. Fetch RIT author details (MODIFIED)
+    // We join 'book_chapter_authors' (bca) with 'faculty' (f) to get the author's name
+    // and select the necessary new columns (rit_faculty_id and is_supervisor).
+    $authors_sql = "SELECT 
+                        bca.rit_faculty_id, 
+                        f.name AS author_name, 
+                        bca.is_score_split,
+                        bca.is_supervisor 
+                    FROM book_chapter_authors bca
+                    INNER JOIN faculty f ON bca.rit_faculty_id = f.faculty_id
+                    WHERE bca.book_chapter_id = ?";
+    
+    $authors_stmt = $conn->prepare($authors_sql);
+    $authors_stmt->bind_param("i", $chapter_id);
+    $authors_stmt->execute();
+    $authors_result = $authors_stmt->get_result();
+    
+    $book_chapter_to_edit['authors'] = [];
+    while ($author_row = $authors_result->fetch_assoc()) {
+        $book_chapter_to_edit['authors'][] = $author_row;
+    }
+    $authors_stmt->close();
+}
+
+$scopus_citation_to_edit = null;
+if ($action == 'edit_scopus_citation' && isset($_GET['id'])) {
+    $stmt = $conn->prepare("SELECT * FROM scopus_citations WHERE id = ?");
+    $stmt->bind_param("i", $_GET['id']);
+    $stmt->execute();
+    $scopus_citation_to_edit = $stmt->get_result()->fetch_assoc();
+}
+
+// --- PHP LOGIC FOR DISPLAY/SCORECARD ---
+$selected_fid = $_GET['faculty_id'] ?? null;
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Faculty Scorecard & Management</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+</head>
+<body>
+<div class="container">
+    <div class="header">
+        <h2>Faculty Details and Score</h2>
+    </div>
+
+    <div class="card">
+        <div class="card-body">
+            <form method="GET" action="display1.php" class="view-form">
+                <label for="faculty_id">Select Faculty:</label>
+                <select name="faculty_id" id="faculty_id">
+                    <option value="">-- Select Faculty --</option>
+                    <?php
+                    $facultyResult = $conn->query("SELECT faculty_id, name FROM faculty ORDER BY name");
+                    while ($faculty = $facultyResult->fetch_assoc()) {
+                        $selected = ($selected_fid == $faculty['faculty_id']) ? 'selected' : '';
+                        echo "<option value='{$faculty['faculty_id']}' {$selected}>{$faculty['faculty_id']} - {$faculty['name']}</option>";
+                    }
+                    ?>
+                </select>
+                <button type="submit" class="btn">View Details</button>
+            </form>
+        </div>
+    </div>
+
+    <?php if ($selected_fid): ?>
+    <div class="card">
+        <div class="card-header">Detailed Data for <?php echo htmlspecialchars($selected_fid); ?></div>
+        <div class="card-body">
+            <h4>Patents</h4>
+            <table>
+                <thead><tr><th>Title</th><th>Application No.</th><th>Filed Date</th><th>Status</th><th>Inventors</th></tr></thead>
+                <tbody>
+                    <?php
+                    $patent_sql = "SELECT title, application_number, filed_date, status, inventors FROM patents WHERE faculty_id = ?";
+                    $p_stmt = $conn->prepare($patent_sql);
+                    $p_stmt->bind_param("s", $selected_fid);
+                    $p_stmt->execute();
+                    $p_result = $p_stmt->get_result();
+                    if ($p_result->num_rows > 0) {
+                        while ($row = $p_result->fetch_assoc()) {
+                            echo "<tr><td>".htmlspecialchars($row['title'])."</td><td>".htmlspecialchars($row['application_number'])."</td><td>".htmlspecialchars($row['filed_date'])."</td><td>".htmlspecialchars($row['status'])."</td><td>".str_replace(',', ',<br>', htmlspecialchars($row['inventors']))."</td></tr>";
+                        }
+                    } else { echo "<tr><td colspan='5'>No patents found.</td></tr>"; }
+                    ?>
+                </tbody>
+            </table>
+            <h4>Copyrights</h4>
+            <table>
+                <thead><tr><th>Title</th><th>Diary No.</th><th>Filed Date</th><th>Status</th><th>Applicants</th></tr></thead>
+                <tbody>
+                     <?php
+                    $copyright_sql = "SELECT title_of_copyright, diary_number, filed_date, status, applicants FROM copyrights WHERE faculty_id = ?";
+                    $c_stmt = $conn->prepare($copyright_sql);
+                    $c_stmt->bind_param("s", $selected_fid);
+                    $c_stmt->execute();
+                    $c_result = $c_stmt->get_result();
+                    if ($c_result->num_rows > 0) {
+                        while ($row = $c_result->fetch_assoc()) {
+                            echo "<tr><td>".htmlspecialchars($row['title_of_copyright'])."</td><td>".htmlspecialchars($row['diary_number'])."</td><td>".htmlspecialchars($row['filed_date'])."</td><td>".htmlspecialchars($row['status'])."</td><td>".str_replace(',', ',<br>', htmlspecialchars($row['applicants']))."</td></tr>";
+                        }
+                    } else { echo "<tr><td colspan='5'>No copyrights found.</td></tr>"; }
+                    ?>
+                </tbody>
+            </table>
+            
+            <div class="table-header-with-button">
+                <h4>Journals</h4>
+                <button id="showJournalFormBtn" class="btn">Add New Journal</button>
+            </div>
+            <div id="addJournalFormContainer" style="display: none; margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                 <h4>Add New Journal</h4>
+                 <form action="display1.php" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="save_new_journal" value="1">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Faculty ID</label><input type="text" name="faculty_id" value="<?php echo htmlspecialchars($selected_fid); ?>" readonly></div>
+                        <div class="form-grid-item"><label>Paper Title</label><input type="text" name="title" required></div>
+                        <div class="form-grid-item"><label>Journal Name</label><input type="text" name="journal_name" required></div>
+                        <div class="form-grid-item"><label>Publication Year</label><input type="number" name="publication_year" required></div>
+                        <div class="form-grid-item"><label>Indexing</label><select name="indexing" required><option value="">-- Select --</option><option value="WoS">WoS</option><option value="SCI">SCI</option><option value="ESCI">ESCI</option><option value="Scopus">Scopus</option></select></div>
+                        <div class="form-grid-item"><label>Volume</label><input type="text" name="volume" required></div>
+                        <div class="form-grid-item"><label>Issue</label><input type="text" name="issue" required></div>
+                        <div class="form-grid-item"><label>Page Numbers</label><input type="text" name="page_numbers" required></div>
+                        <div class="form-grid-item"><label>DOI</label><input type="text" name="doi" required></div>
+                        <div class="form-grid-item"><label>Total Authors</label><input type="number" name="no_of_authors" required></div>
+                        <div class="form-grid-item"><label>RIT Authors</label><input type="number" name="no_of_rit_authors" id="no_of_rit_authors" required></div>
+                        <div class="form-grid-item"><label>Proof Document</label><input type="file" name="no_objection_proof" required></div>
+                    </div>
+                    <div id="rit_authors_container" style="margin-top: 15px;"></div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Save Journal</button>
+                 </form>
+            </div>
+            
+            <?php if ($action == 'edit_journal' && $journal_to_edit): ?>
+            <div id="journal-edit-form" style="margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                <h4>Edit Journal</h4>
+                <form action="display1.php" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="update_journal" value="1">
+                    <input type="hidden" name="journal_id" value="<?php echo $journal_to_edit['id']; ?>">
+                    <input type="hidden" name="faculty_id" value="<?php echo htmlspecialchars($journal_to_edit['faculty_id']); ?>">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Paper Title</label><input type="text" name="title" value="<?php echo htmlspecialchars($journal_to_edit['title']); ?>" required></div>
+                        <div class="form-grid-item"><label>Journal Name</label><input type="text" name="journal_name" value="<?php echo htmlspecialchars($journal_to_edit['journal_name']); ?>" required></div>
+                        <div class="form-grid-item"><label>Publication Year</label><input type="number" name="publication_year" value="<?php echo htmlspecialchars($journal_to_edit['publication_year']); ?>" required></div>
+                        <div class="form-grid-item"><label>Indexing</label><select name="indexing" required><option value="WoS" <?php if($journal_to_edit['indexing'] == 'WoS') echo 'selected'; ?>>WoS</option><option value="SCI" <?php if($journal_to_edit['indexing'] == 'SCI') echo 'selected'; ?>>SCI</option><option value="ESCI" <?php if($journal_to_edit['indexing'] == 'ESCI') echo 'selected'; ?>>ESCI</option><option value="Scopus" <?php if($journal_to_edit['indexing'] == 'Scopus') echo 'selected'; ?>>Scopus</option></select></div>
+                        <div class="form-grid-item"><label>Volume</label><input type="text" name="volume" value="<?php echo htmlspecialchars($journal_to_edit['volume']); ?>"></div>
+                        <div class="form-grid-item"><label>Issue</label><input type="text" name="issue" value="<?php echo htmlspecialchars($journal_to_edit['issue']); ?>"></div>
+                        <div class="form-grid-item"><label>Page Numbers</label><input type="text" name="page_numbers" value="<?php echo htmlspecialchars($journal_to_edit['page_numbers']); ?>"></div>
+                        <div class="form-grid-item"><label>DOI</label><input type="text" name="doi" value="<?php echo htmlspecialchars($journal_to_edit['doi']); ?>"></div>
+                        <div class="form-grid-item"><label>Total Authors</label><input type="number" name="no_of_authors" value="<?php echo htmlspecialchars($journal_to_edit['no_of_authors']); ?>" required></div>
+                        <div class="form-grid-item"><label>RIT Authors</label><input type="number" id="edit_no_of_rit_authors" name="no_of_rit_authors" value="<?php echo htmlspecialchars($journal_to_edit['no_of_rit_authors']); ?>" required></div>
+                    </div>
+                    <h4 style="margin-top: 20px;">RIT Author Details</h4>
+                    <div id="edit_rit_authors_container"></div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Update Journal</button>
+                    <a href="display1.php?faculty_id=<?php echo $selected_fid; ?>" class="btn-secondary">Cancel</a>
+                </form>
+            </div>
+            <?php endif; ?>
+            
+            <table>
+                <thead><tr><th>Title</th><th>Journal Name</th><th>Year</th><th>Indexing</th><th>Vol/Issue</th><th>DOI</th><th>Authors (RIT/Total)</th><th>Action</th></tr></thead>
+                <tbody>
+                    <?php
+                    $journal_sql = "SELECT * FROM journals WHERE faculty_id = ?";
+                    $j_stmt = $conn->prepare($journal_sql);
+                    $j_stmt->bind_param("s", $selected_fid);
+                    $j_stmt->execute();
+                    $j_result = $j_stmt->get_result();
+                    if ($j_result->num_rows > 0) {
+                        while ($journal = $j_result->fetch_assoc()) {
+                            echo "<tr><td>".htmlspecialchars($journal['title'])."</td><td>".htmlspecialchars($journal['journal_name'])."</td><td>".htmlspecialchars($journal['publication_year'])."</td><td>".htmlspecialchars($journal['indexing'])."</td><td>".htmlspecialchars($journal['volume'])." / ".htmlspecialchars($journal['issue'])."</td><td><a href='https://doi.org/".htmlspecialchars($journal['doi'])."' target='_blank'>".htmlspecialchars($journal['doi'])."</a></td><td>".htmlspecialchars($journal['no_of_rit_authors'])." / ".htmlspecialchars($journal['no_of_authors'])."</td><td class='actions'><a href='display1.php?action=edit_journal&id=".$journal['id']."&faculty_id=".$selected_fid."#journal-edit-form' title='Edit'><i class='fa-solid fa-pen'></i></a><a href='display1.php?action=delete_journal&id=".$journal['id']."&faculty_id=".$selected_fid."' title='Delete' onclick='return confirm(\"Are you sure?\");'><i class='fa-solid fa-trash'></i></a></td></tr>";
+                        }
+                    } else { echo "<tr><td colspan='8'>No journals found.</td></tr>"; }
+                    ?>
+                </tbody>
+            </table>
+            
+            <div class="table-header-with-button">
+                <h4>Book Chapters</h4>
+                <button id="showBookFormBtn" class="btn">Add New Book Chapter</button>
+            </div>
+            <div id="addBookFormContainer" style="display: none; margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                <h4>Add New Book Chapter</h4>
+                <form action="display1.php" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="save_new_book_chapter" value="1">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Faculty ID</label><input type="text" name="faculty_id" value="<?php echo htmlspecialchars($selected_fid); ?>" readonly></div>
+                        <div class="form-grid-item"><label>Chapter Title</label><input type="text" name="chapter_title" required></div>
+                        <div class="form-grid-item"><label>Book Title</label><input type="text" name="book_title" required></div>
+                        <div class="form-grid-item"><label>Publication Year</label><input type="number" name="publication_year" required></div>
+                        <div class="form-grid-item"><label>Publisher</label><input type="text" name="publisher"></div>
+                        <div class="form-grid-item"><label>Indexing Type</label><select name="indexing_type" required><option value="">-- Select --</option><option value="Scopus">Scopus</option><option value="ISBN">ISBN</option></select></div>
+                        <div class="form-grid-item"><label>ISBN</label><input type="text" name="isbn"></div>
+                        <div class="form-grid-item"><label>Total Authors</label><input type="number" name="no_of_authors" required></div>
+                        <div class="form-grid-item"><label>RIT Authors</label><input type="number" name="no_of_rit_authors_book" id="no_of_rit_authors_book" required></div>
+                        <div class="form-grid-item"><label>Proof Document</label><input type="file" name="book_proof_file"></div>
+                    </div>
+                    <div id="rit_authors_container_book" style="margin-top: 15px;"></div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Save Book Chapter</button>
+                </form>
+            </div>
+            <?php if ($action == 'edit_book_chapter' && $book_chapter_to_edit): ?>
+            <div id="book-chapter-edit-form" style="margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                <h4>Edit Book Chapter</h4>
+                <form action="display1.php" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="update_book_chapter" value="1">
+                    <input type="hidden" name="book_chapter_id" value="<?php echo $book_chapter_to_edit['id']; ?>">
+                    <input type="hidden" name="faculty_id" value="<?php echo htmlspecialchars($book_chapter_to_edit['faculty_id']); ?>">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Chapter Title</label><input type="text" name="chapter_title" value="<?php echo htmlspecialchars($book_chapter_to_edit['chapter_title']); ?>" required></div>
+                        <div class="form-grid-item"><label>Book Title</label><input type="text" name="book_title" value="<?php echo htmlspecialchars($book_chapter_to_edit['book_title']); ?>" required></div>
+                        <div class="form-grid-item"><label>Publication Year</label><input type="number" name="publication_year" value="<?php echo htmlspecialchars($book_chapter_to_edit['publication_year']); ?>" required></div>
+                        <div class="form-grid-item"><label>Publisher</label><input type="text" name="publisher" value="<?php echo htmlspecialchars($book_chapter_to_edit['publisher']); ?>"></div>
+                        <div class="form-grid-item"><label>Indexing</label><select name="indexing_type" required><option value="Scopus" <?php if($book_chapter_to_edit['indexing_type'] == 'Scopus') echo 'selected'; ?>>Scopus</option><option value="ISBN" <?php if($book_chapter_to_edit['indexing_type'] == 'ISBN') echo 'selected'; ?>>ISBN</option></select></div>
+                        <div class="form-grid-item"><label>ISBN</label><input type="text" name="isbn" value="<?php echo htmlspecialchars($book_chapter_to_edit['isbn']); ?>"></div>
+                        <div class="form-grid-item"><label>Total Authors</label><input type="number" name="no_of_authors" value="<?php echo htmlspecialchars($book_chapter_to_edit['no_of_authors']); ?>" required></div>
+                        <div class="form-grid-item"><label>RIT Authors</label><input type="number" id="edit_no_of_rit_authors_book" name="no_of_rit_authors_book" value="<?php echo htmlspecialchars($book_chapter_to_edit['no_of_rit_authors']); ?>" required></div>
+                    </div>
+                    <h4 style="margin-top: 20px;">RIT Author Details</h4>
+                    <div id="edit_rit_authors_container_book"></div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Update Book Chapter</button>
+                    <a href="display1.php?faculty_id=<?php echo $selected_fid; ?>" class="btn-secondary">Cancel</a>
+                </form>
+            </div>
+            <?php endif; ?>
+            <table>
+    <table>
+    <thead>
+        <tr>
+            <th>Chapter Title</th>
+            <th>Book Title</th>
+            <th>Year</th>
+            <th>Indexing</th>
+            <th>Publisher</th>
+            <th>ISBN</th>
+            <th>Authors (RIT/Total)</th>
+            <th>Action</th>
+        </tr>
+    </thead>
+    <tbody>
+        <?php
+        // MODIFIED SQL QUERY: We no longer need GROUP_CONCAT
+        $bc_sql = "SELECT bc.* FROM book_chapters bc WHERE bc.faculty_id = ? GROUP BY bc.id";
+                
+        $bc_stmt = $conn->prepare($bc_sql);
+        $bc_stmt->bind_param("s", $selected_fid);
+        $bc_stmt->execute();
+        $bc_result = $bc_stmt->get_result();
+        
+        if ($bc_result->num_rows > 0) {
+            while ($chapter = $bc_result->fetch_assoc()) {
+                
+                // Format the author count string
+                $author_count = htmlspecialchars($chapter['no_of_rit_authors']) . " / " . htmlspecialchars($chapter['no_of_authors']);
+
+                echo "<tr>
+                        <td>".htmlspecialchars($chapter['chapter_title'])."</td>
+                        <td>".htmlspecialchars($chapter['book_title'])."</td>
+                        <td>".htmlspecialchars($chapter['publication_year'])."</td>
+                        <td>".htmlspecialchars($chapter['indexing_type'])."</td>
+                        <td>".htmlspecialchars($chapter['publisher'])."</td>
+                        <td>".htmlspecialchars($chapter['isbn'])."</td>
+                        <td>".$author_count."</td>
+                        <td class='actions'>
+                            <a href='display1.php?action=edit_book_chapter&id=".$chapter['id']."&faculty_id=".$selected_fid."#book-chapter-edit-form' title='Edit'><i class='fa-solid fa-pen'></i></a>
+                            <a href='display1.php?action=delete_book_chapter&id=".$chapter['id']."&faculty_id=".$selected_fid."' title='Delete' onclick='return confirm(\"Are you sure?\");'><i class='fa-solid fa-trash'></i></a>
+                        </td>
+                      </tr>";
+            }
+        } else { 
+            // The colspan is now 8 to match the new number of columns
+            echo "<tr><td colspan='8'>No book chapters found.</td></tr>"; 
+        }
+        $bc_stmt->close();
+        ?>
+    </tbody>
+</table>
+
+            <div class="table-header-with-button">
+                <h4>Scopus Citations</h4>
+                <button id="showScopusFormBtn" class="btn">Add New Scopus Citation</button>
+            </div>
+            <div id="addScopusFormContainer" style="display: none; margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                <h4>Add New Scopus Citation</h4>
+                <form action="display1.php" method="post">
+                    <input type="hidden" name="save_scopus_citation" value="1">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Faculty ID</label><input type="text" name="faculty_id" value="<?php echo htmlspecialchars($selected_fid); ?>" readonly></div>
+                        <div class="form-grid-item"><label>Scopus Link</label><input type="url" name="citation_link" required></div>
+                        <div class="form-grid-item"><label>Citation Count</label><input type="number" name="citation_count" required></div>
+                    </div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Save Citation</button>
+                </form>
+            </div>
+            <?php if ($action == 'edit_scopus_citation' && $scopus_citation_to_edit): ?>
+            <div id="scopus-edit-form" style="margin-bottom: 20px; padding-top: 20px; border-top: 1px solid #eee;">
+                <h4>Edit Scopus Citation</h4>
+                <form action="display1.php" method="post">
+                    <input type="hidden" name="update_scopus_citation" value="1">
+                    <input type="hidden" name="scopus_id" value="<?php echo $scopus_citation_to_edit['id']; ?>">
+                    <input type="hidden" name="faculty_id" value="<?php echo htmlspecialchars($scopus_citation_to_edit['faculty_id']); ?>">
+                    <div class="form-grid">
+                        <div class="form-grid-item"><label>Scopus Link</label><input type="url" name="citation_link" value="<?php echo htmlspecialchars($scopus_citation_to_edit['citation_link']); ?>" required></div>
+                        <div class="form-grid-item"><label>Citation Count</label><input type="number" name="citation_count" value="<?php echo htmlspecialchars($scopus_citation_to_edit['citation_count']); ?>" required></div>
+                    </div>
+                    <button type="submit" class="btn" style="margin-top: 15px;">Update Citation</button>
+                    <a href="display1.php?faculty_id=<?php echo $selected_fid; ?>" class="btn-secondary">Cancel</a>
+                </form>
+            </div>
+            <?php endif; ?>
+            <table>
+                <thead><tr><th>Citation Count</th><th>Scopus Link</th><th>Action</th></tr></thead>
+                <tbody>
+                    <?php
+                    $scopus_sql = "SELECT * FROM scopus_citations WHERE faculty_id = ?";
+                    $scopus_stmt = $conn->prepare($scopus_sql);
+                    $scopus_stmt->bind_param("s", $selected_fid);
+                    $scopus_stmt->execute();
+                    $scopus_result = $scopus_stmt->get_result();
+                    if ($scopus_result->num_rows > 0) {
+                        while ($citation = $scopus_result->fetch_assoc()) {
+                            echo "<tr><td>".htmlspecialchars($citation['citation_count'])."</td><td><a href='".htmlspecialchars($citation['citation_link'])."' target='_blank'>View Link</a></td><td class='actions'><a href='display1.php?action=edit_scopus_citation&id=".$citation['id']."&faculty_id=".$selected_fid."#scopus-edit-form' title='Edit'><i class='fa-solid fa-pen'></i></a><a href='display1.php?action=delete_scopus_citation&id=".$citation['id']."&faculty_id=".$selected_fid."' title='Delete' onclick='return confirm(\"Are you sure?\");'><i class='fa-solid fa-trash'></i></a></td></tr>";
+                        }
+                    } else { echo "<tr><td colspan='3'>No Scopus citations found.</td></tr>"; }
+                    ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    
+    <div class="card">
+        <div class="card-header">Scorecard</div>
+        <div class="card-body">
+             <?php
+                 // --- CALCULATION LOGIC ---
+                 $faculty_dept_sql = "SELECT department FROM faculty WHERE faculty_id = ?";
+                 $dept_stmt = $conn->prepare($faculty_dept_sql);
+                 $dept_stmt->bind_param("s", $selected_fid);
+                 $dept_stmt->execute();
+                 $faculty_department_result = $dept_stmt->get_result();
+                 $limit = 3;
+                 if($faculty_department_result->num_rows > 0){
+                     $faculty_department = $faculty_department_result->fetch_assoc()['department'];
+                     if (in_array($faculty_department, ['CSE', 'AIDS', 'ECE'])) { $limit = 4; }
+                 }
+                 $patent_points = 0;
+                 $sql_granted = "SELECT COUNT(*) as count FROM patents WHERE faculty_id = ? AND no_of_inventors <= ? AND status = 'Granted'";
+                 $stmt_granted = $conn->prepare($sql_granted);
+                 $stmt_granted->bind_param("si", $selected_fid, $limit);
+                 $stmt_granted->execute();
+                 if ($stmt_granted->get_result()->fetch_assoc()['count'] > 0) {
+                     $patent_points = 10;
+                 } else {
+                     $sql_pub = "SELECT COUNT(*) as count FROM patents WHERE faculty_id = ? AND no_of_inventors <= ? AND status = 'Published'";
+                     $stmt_pub = $conn->prepare($sql_pub);
+                     $stmt_pub->bind_param("si", $selected_fid, $limit);
+                     $stmt_pub->execute();
+                     if ($stmt_pub->get_result()->fetch_assoc()['count'] > 0) { $patent_points = 5; }
+                 }
+                 $copyright_points = 0;
+                 $sql_copy = "SELECT COUNT(*) as count FROM copyrights WHERE faculty_id = ? AND no_of_applicants <= ? AND status = 'Published'";
+                 $stmt_copy = $conn->prepare($sql_copy);
+                 $stmt_copy->bind_param("si", $selected_fid, $limit);
+                 $stmt_copy->execute();
+                 $copyright_points = $stmt_copy->get_result()->fetch_assoc()['count'] * 2.5;
+                 if ($copyright_points > 5) $copyright_points = 5;
+                 $pat_copy_total = $patent_points + $copyright_points;
+                 if ($pat_copy_total > 15) $pat_copy_total = 15;
+                 
+                // Journal paper points (Max. 25)
+
+// 💥 CORRECTED LOGIC: SUM points_awarded directly from the table
+$journal_paper_points = 0;
+$sql_j_points = "SELECT SUM(points_awarded) AS total_journal_points 
+                 FROM journal_authors 
+                 WHERE rit_faculty_id = ?";
+                 
+$stmt_j_points = $conn->prepare($sql_j_points);
+if ($stmt_j_points === false) { 
+    // Handle error or log
+    error_log("Error preparing point aggregation query: " . $conn->error);
+    $journal_paper_points = 0; 
+} else {
+    $stmt_j_points->bind_param("s", $selected_fid);
+    $stmt_j_points->execute();
+    $res_j_points = $stmt_j_points->get_result();
+    $row = $res_j_points->fetch_assoc();
+    
+    // Use the summed points (which might be null if no entries exist)
+    $journal_paper_points = (float)($row['total_journal_points'] ?? 0);
+    close_statement_if_exists($stmt_j_points);
+}
+
+// Capping (Max 25)
+if ($journal_paper_points > 25) { 
+    $journal_paper_points = 25; 
+}
+// You would then display $journal_paper_points (e.g., 22.50)
+                 
+                 // Book Chapter points (Max. 10)
+                 $book_chapter_points = 0;
+                 $sql_bc = "SELECT bc.id, bc.indexing_type FROM book_chapters bc WHERE bc.faculty_id = ?";
+                 $stmt_bc = $conn->prepare($sql_bc);
+                 $stmt_bc->bind_param("s", $selected_fid);
+                 $stmt_bc->execute();
+                 $res_bc = $stmt_bc->get_result();
+                 $book_chapters_data = [];
+                 while ($row = $res_bc->fetch_assoc()) {
+                     $book_chapters_data[$row['id']]['indexing_type'] = $row['indexing_type'];
+                     $sql_authors = "SELECT COUNT(is_score_split) as sharing_count FROM book_chapter_authors WHERE book_chapter_id = ? AND is_score_split = 1";
+                     $stmt_authors = $conn->prepare($sql_authors);
+                     $stmt_authors->bind_param("i", $row['id']);
+                     $stmt_authors->execute();
+                     $authors_result = $stmt_authors->get_result()->fetch_assoc();
+                     $book_chapters_data[$row['id']]['sharing_co_authors'] = $authors_result['sharing_count'];
+                 }
+                 foreach ($book_chapters_data as $id => $data) {
+                     $base_points = 0;
+                     if ($data['indexing_type'] === 'Scopus') {
+                         $base_points = 5;
+                     } elseif ($data['indexing_type'] === 'ISBN') {
+                         $base_points = 3;
+                     }
+                     $total_sharers = ($data['sharing_co_authors'] > 0) ? $data['sharing_co_authors'] + 1 : 1;
+                     $book_chapter_points += ($base_points / $total_sharers);
+                 }
+                 if ($book_chapter_points > 10) { $book_chapter_points = 10; }
+                 
+                 // Scopus Citations points (Max. 5)
+                 $scopus_citations_points = 0;
+                 $sql_sc = "SELECT SUM(citation_count) as total_citations FROM scopus_citations WHERE faculty_id = ?";
+                 $stmt_sc = $conn->prepare($sql_sc);
+                 $stmt_sc->bind_param("s", $selected_fid);
+                 $stmt_sc->execute();
+                 $res_sc = $stmt_sc->get_result()->fetch_assoc();
+                 $total_citations = $res_sc['total_citations'] ?? 0;
+                 $scopus_citations_points = $total_citations * 0.5;
+                 if ($scopus_citations_points > 5) { $scopus_citations_points = 5; }
+
+                 $journal_total = $journal_paper_points + $book_chapter_points + $scopus_citations_points;
+                 if ($journal_total > 30) { $journal_total = 30; }
+
+                 $grand_total = $pat_copy_total + $journal_total;
+             ?>
+             <table>
+                 <thead><tr><th>S. No</th><th>Details</th><th>Points Obtained</th><th>Total Points</th></tr></thead>
+                 <tbody>
+                     <tr style="background-color: #e9ecef;"><td>1</td><td><strong>Patents/ Copyright (Max. 15)</strong></td><td></td><td><strong><?php echo number_format($pat_copy_total, 2); ?></strong></td></tr>
+                     <tr><td></td><td>a) Patents (Max. 10)</td><td><?php echo number_format($patent_points, 2); ?></td><td></td></tr>
+                     <tr><td></td><td>b) Copyright Granted (Max. 5)</td><td><?php echo number_format($copyright_points, 2); ?></td><td></td></tr>
+                     <tr style="background-color: #e9ecef;"><td>2</td><td><strong>Journal Publications (Max. 30)</strong></td><td></td><td><strong><?php echo number_format($journal_total, 2); ?></strong></td></tr>
+                     <tr><td></td><td>a) Journal Papers (Max. 25)</td><td><?php echo number_format($journal_paper_points, 2); ?></td><td></td></tr>
+                     <tr><td></td><td>b) Book Chapters (Max. 10)</td><td><?php echo number_format($book_chapter_points, 2); ?></td><td></td></tr>
+                     <tr><td></td><td>c) Scopus Citations (Max. 5)</td><td><?php echo number_format($scopus_citations_points, 2); ?></td><td></td></tr>
+                     <tr style="font-weight: bold; background-color: #f8f9fa;"><td colspan="3" style="text-align: right;">TOTAL (OUT OF 100)</td><td><?php echo number_format($grand_total, 2); ?></td></tr>
+                 </tbody>
+             </table>
+        </div>
+    </div>
+    <?php endif; ?>
+
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    // --- JAVASCRIPT FOR TOGGLE BUTTONS ---
+    function setupFormToggle(buttonId, formId) {
+        const showFormBtn = document.getElementById(buttonId);
+        const formContainer = document.getElementById(formId);
+        if (showFormBtn && formContainer) {
+            showFormBtn.addEventListener('click', function() {
+                const isHidden = formContainer.style.display === 'none' || formContainer.style.display === '';
+                formContainer.style.display = isHidden ? 'block' : 'none';
+                this.textContent = isHidden ? 'Close' : this.dataset.originalText;
+            });
+            showFormBtn.dataset.originalText = showFormBtn.textContent;
+        }
+    }
+    setupFormToggle('showJournalFormBtn', 'addJournalFormContainer');
+    setupFormToggle('showBookFormBtn', 'addBookFormContainer');
+    setupFormToggle('showScopusFormBtn', 'addScopusFormContainer');
+
+    // --- JAVASCRIPT FOR JOURNAL DYNAMIC FIELDS ---
+    const addRitAuthorsInput = document.getElementById('no_of_rit_authors');
+    if (addRitAuthorsInput) {
+        addRitAuthorsInput.addEventListener('input', function() {
+            const count = parseInt(this.value, 10);
+            const container = document.getElementById('rit_authors_container');
+            updateAuthorFields(count, container, '');
+        });
+    }
+
+    const editRitAuthorsInput = document.getElementById('edit_no_of_rit_authors');
+    if (editRitAuthorsInput) {
+        editRitAuthorsInput.addEventListener('input', function() {
+            const count = parseInt(this.value, 10);
+            const container = document.getElementById('edit_rit_authors_container');
+            const existingAuthors = Array.from(container.querySelectorAll('.form-group-inline')).map(div => {
+                return {
+                    author_name: div.querySelector('input[type="text"]').value,
+                    is_score_split: div.querySelector('input[type="checkbox"]').checked
+                };
+            });
+            updateAuthorFields(count, container, '', existingAuthors);
+        });
+    }
+
+    // --- JAVASCRIPT FOR BOOK CHAPTER DYNAMIC FIELDS ---
+    const addBookAuthorsInput = document.getElementById('no_of_rit_authors_book');
+    if (addBookAuthorsInput) {
+        addBookAuthorsInput.addEventListener('input', function() {
+            const count = parseInt(this.value, 10);
+            const container = document.getElementById('rit_authors_container_book');
+            updateAuthorFields(count, container, 'book');
+        });
+    }
+
+    const editBookAuthorsInput = document.getElementById('edit_no_of_rit_authors_book');
+    if (editBookAuthorsInput) {
+        editBookAuthorsInput.addEventListener('input', function() {
+            const count = parseInt(this.value, 10);
+            const container = document.getElementById('edit_rit_authors_container_book');
+            const existingAuthors = Array.from(container.querySelectorAll('.form-group-inline')).map(div => {
+                return {
+                    author_name: div.querySelector('input[type="text"]').value,
+                    is_score_split: div.querySelector('input[type="checkbox"]').checked
+                };
+            });
+            updateAuthorFields(count, container, 'book', existingAuthors);
+        });
+    }
+
+   // --- REUSABLE FUNCTION TO ADD/REMOVE AUTHOR FIELDS (Modified) ---
+// --- REUSABLE FUNCTION TO ADD/REMOVE AUTHOR FIELDS (REPLACE THE OLD ONE) ---
+function updateAuthorFields(count, container, type, authorsData = []) {
+    if (!container) return;
+    container.innerHTML = '';
+    if (isNaN(count) || count <= 0) return;
+
+    // --- CORRECTED LOGIC: Determine field names based on 'type' ---
+    const facultyIdName = (type === 'book') ? 'rit_faculty_id_book[]' : 'rit_author_name[]';
+    const splitName = (type === 'book') ? `score_split_book` : `is_score_split`;
+    const supervisorName = (type === 'book') ? `supervisor_book` : `is_supervisor`;
+
+    const facultyIdInput = document.querySelector('input[name="faculty_id"]');
+    const defaultFacultyId = facultyIdInput ? facultyIdInput.value : '';
+
+    for (let i = 0; i < count; i++) {
+        const authorGroup = document.createElement('div');
+        authorGroup.className = 'form-group-inline';
+        
+        const data = authorsData[i] || {};
+        const authorId = data.rit_faculty_id || ''; // Always use rit_faculty_id from PHP
+        
+        let finalAuthorId = authorId;
+        if (i === 0 && !authorId) {
+            finalAuthorId = defaultFacultyId;
+        }
+
+        const isSplit = data.is_score_split == 1;
+        const isSupervisor = data.is_supervisor == 1;
+
+        // --- CORRECTED LOGIC: Use the dynamic field names ---
+        authorGroup.innerHTML = `
+            <input type="text"
+                   name="${facultyIdName}"
+                   placeholder="Enter RIT faculty ID"
+                   value="${finalAuthorId}"
+                   required>
+            
+            <input type="checkbox" name="${splitName}[${i}]" value="1" ${isSplit ? 'checked' : ''}>
+            <label> Split Score?</label>
+            
+            <input type="checkbox" name="${supervisorName}[${i}]" value="1" ${isSupervisor ? 'checked' : ''}>
+            <label> Supervisor?</label>
+        `;
+        container.appendChild(authorGroup);
+    }
+}
+
+    // --- IMMEDIATE UPDATE FOR EDIT FORMS ON LOAD ---
+    <?php if ($action == 'edit_journal' && $journal_to_edit): ?>
+        const initialCountJournal = document.getElementById('edit_no_of_rit_authors').value;
+        const editContainerJournal = document.getElementById('edit_rit_authors_container');
+        const authorsDataJournal = <?php echo json_encode($journal_to_edit['authors'] ?? []); ?>;
+        updateAuthorFields(parseInt(initialCountJournal, 10), editContainerJournal, '', authorsDataJournal);
+    <?php endif; ?>
+
+    <?php if ($action == 'edit_book_chapter' && $book_chapter_to_edit): ?>
+        const initialCountBook = document.getElementById('edit_no_of_rit_authors_book').value;
+        const editContainerBook = document.getElementById('edit_rit_authors_container_book');
+        const authorsDataBook = <?php echo json_encode($book_chapter_to_edit['authors'] ?? []); ?>;
+        updateAuthorFields(parseInt(initialCountBook, 10), editContainerBook, 'book', authorsDataBook);
+    <?php endif; ?>
+});
+</script>
+</body>
+</html>

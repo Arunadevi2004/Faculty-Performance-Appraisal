@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Faculty Appraisal</title>
+    <link
+      rel="stylesheet"
+      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"
+    />
+    <link rel="stylesheet" href="register.css" />
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-family: "Segoe UI", sans-serif;
+      }
+      body {
+        background: #f0f2f5;
+        display: flex;
+        justify-content: center; /* Horizontally centers the flex item */
+        align-items: center; /* Vertically centers the flex item */
+        min-height: 100vh; /* Use min-height for full viewport height */
+        margin: 0; /* Remove default body margin */
+      }
+
+      .container {
+        width: 90%;
+        max-width: 1000px;
+        height: 600px; /* Keep this if you want a fixed height */
+        position: relative;
+        background: #fff;
+        overflow: hidden;
+        border-radius: 15px;
+        box-shadow: 0 0 20px rgba(0, 0, 0, 0.1);
+      }
+      .form-container {
+        position: absolute;
+        top: 0;
+        height: 100%;
+        width: 50%;
+        padding: 50px;
+        transition: all 0.6s ease-in-out;
+        z-index: 2;
+        background: #fff;
+        overflow-y: auto;
+      }
+      .login-container {
+        left: 0;
+      }
+      .register-container {
+        right: 0;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .container.slide .login-container {
+        transform: translateX(-100%);
+        opacity: 0;
+        pointer-events: none;
+      }
+      .container.slide .register-container {
+        opacity: 1;
+        pointer-events: all;
+        right: 0;
+      }
+      .image-panel {
+        position: absolute;
+        top: 0;
+        right: 0;
+        height: 100%;
+        width: 50%;
+        transition: transform 0.6s ease-in-out;
+        z-index: 1;
+      }
+      .image-panel img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      .container.slide .image-panel {
+        transform: translateX(-100%);
+      }
+      form {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+      }
+      h2 {
+        margin-bottom: 20px;
+        color: #003366;
+        text-align: center;
+      }
+      h3 {
+        margin-bottom: 20px;
+        color: #003366;
+        text-align: center;
+      }
+      input {
+        margin-bottom: 15px;
+        padding: 12px;
+        border: 1px solid #ccc;
+        border-radius: 8px;
+      }
+      button {
+        padding: 12px;
+        border: none;
+        background-color: #003366;
+        color: white;
+        cursor: pointer;
+        border-radius: 8px;
+        margin-top: 10px;
+        transition: background 0.3s;
+      }
+      button:hover {
+        background-color: #005599;
+      }
+      p {
+        margin-top: 10px;
+        font-size: 14px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 15px;
+      }
+      @media (max-width: 768px) {
+        .container {
+          width: 100%;
+          height: auto;
+          border-radius: 0;
+        }
+        .form-container,
+        .image-panel {
+          width: 100%;
+          position: relative;
+        }
+        .container.slide .image-panel {
+          transform: none;
+        }
+        .register-container {
+          margin-top: 20px;
+        }
+        .container.slide .login-container {
+          display: none;
+        }
+      }
+      form label {
+        display: block;
+        font-size: 14px;
+        margin-bottom: 5px;
+        color: #333;
+        font-weight: 500;
+      }
+      form select {
+        width: 100%;
+        padding: 12px 14px;
+        font-size: 15px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        background-color: #fff;
+        color: #333;
+      }
+      form select:focus {
+        border-color: #007bff;
+        outline: none;
+      }
+      .password-container {
+        position: relative;
+        width: 100%;
+      }
+      .password-container input {
+        width: 100%;
+        padding-right: 40px; /* Adjusted padding for icon */
+      }
+      .toggle-password {
+        position: absolute;
+        right: 15px;
+        top: 40%;
+        transform: translateY(-50%);
+        cursor: pointer;
+        color: #888;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container" id="container">
+      <div class="form-container login-container">
+        <form action="login.php" method="POST">
+          <br /><br />
+          <h2>Welcome to RIT Faculty Portal</h2>
+          <h3>Where Teaching Meets Excellence</h3>
+          <label for="username">Faculty ID</label>
+          <input
+            type="text"
+            name="username"
+            placeholder="Faculty ID"
+            required
+          />
+          <label for="password">Password</label>
+          <div class="password-container">
+            <input
+              type="password"
+              name="password"
+              id="passwordField"
+              placeholder="Password"
+              required
+            />
+            <span class="toggle-password" onclick="togglePasswordVisibility()">
+              <i class="fa-solid fa-eye-slash"></i>
+            </span>
+          </div>
+          <button type="submit">Login</button>
+          <p>New user?</p>
+          <button type="button" id="registerBtn">Register</button>
+        </form>
+      </div>
+
+      <div class="image-panel" id="imagePanel">
+        <img src="rit.jpg" alt="RIT College" />
+      </div>
+
+      <div class="form-container register-container">
+        <form action="register.php" method="POST">
+          <h2>Faculty Registration</h2>
+          <label for="name">Full Name</label>
+          <input type="text" name="name" required />
+          <label for="department">Department</label>
+          <select name="department" required>
+            <option value="" disabled selected>Select Department</option>
+            <option value="CSE">CSE - Computer Science and Engineering</option>
+            <option value="IT">IT - Information Technology</option>
+            <option value="CSBS">
+              CSBS - Computer Science and Business Systems
+            </option>
+            <option value="ECE">
+              ECE - Electronics and Communication Engineering
+            </option>
+            <option value="EEE">
+              EEE - Electrical and Electronics Engineering
+            </option>
+            <option value="AIDS">
+              AIDS - Artificial Intelligence and Data Science
+            </option>
+            <option value="MECH">MECH - Mechanical Engineering</option>
+            <option value="CIVIL">CIVIL - Civil Engineering</option>
+            <option value="AIML">
+              AIML - Artificial Intelligence and Machine Learning
+            </option>
+          </select>
+          <label for="faculty_id">Faculty ID</label>
+          <input type="text" name="faculty_id" required />
+          <label for="qualification">Qualification</label>
+          <input type="text" name="qualification" required />
+          <label for="designation">Designation</label>
+          <select name="designation" required>
+            <option value="" disabled selected>Select Designation</option>
+            <option value="Professor">Professor</option>
+            <option value="Associate Professor">Associate Professor</option>
+            <option value="Assistant Professor">Assistant Professor</option>
+          </select>
+          <label for="dob">Date of Birth</label>
+          <input type="date" name="dob" required />
+          <label for="doj_rit">Date of Joining (RIT)</label>
+          <input type="date" name="doj_rit" required />
+          <label for="total_experience">Total Experience</label>
+          <input type="text" name="total_experience" required />
+          <label for="teaching_experience_rit"
+            >Teaching Experience at RIT</label
+          >
+          <input type="text" name="teaching_experience_rit" required />
+          <label for="teaching_experience_other"
+            >Teaching Experience at Other Institutions</label
+          >
+          <input type="text" name="teaching_experience_other" required />
+          <label for="industrial_experience">Industrial Experience</label>
+          <input type="text" name="industrial_experience" required />
+          <label for="password">Set Password</label>
+          <input type="password" name="password" required />
+          <button type="submit">Submit</button>
+          <button type="button" id="backBtn">Back to Login</button>
+        </form>
+      </div>
+    </div>
+
+    <script>
+      const container = document.getElementById("container");
+      const registerBtn = document.getElementById("registerBtn");
+      const backBtn = document.getElementById("backBtn");
+
+      registerBtn.addEventListener("click", () => {
+        container.classList.add("slide");
+      });
+
+      backBtn.addEventListener("click", () => {
+        container.classList.remove("slide");
+      });
+
+      function togglePasswordVisibility() {
+        var passwordField = document.getElementById("passwordField");
+        var toggleIcon = document.querySelector(".toggle-password");
+
+        // Check the current type of the password field
+        if (passwordField.type === "password") {
+          // If it's a password, change it to text and show the open eye icon
+          passwordField.type = "text";
+          toggleIcon.innerHTML = '<i class="fa-solid fa-eye"></i>';
+        } else {
+          // If it's text, change it back to password and show the slashed eye icon
+          passwordField.type = "password";
+          toggleIcon.innerHTML = '<i class="fa-solid fa-eye-slash"></i>';
+        }
+      }
+    </script>
+  </body>
+</html>

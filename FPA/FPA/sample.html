@@ -1,0 +1,127 @@
+<style>
+  .right-align {
+    float: right;
+    text-align: right;
+    padding-left: 60px;
+  }
+</style>
+
+<table border="1" cellspacing="0" cellpadding="5">
+    <tr>
+        <th>S. No</th>
+        <th>Details</th>
+        <th>Points Obtained</th>
+        <th>Total Points</th>
+    </tr>
+
+    <!-- Row 1: IAT -->
+    <tr>
+        <td rowspan="3">1</td>
+        <td colspan="2"><b>Percentage of Pass in Internal Assessment Test 
+          <span class="right-align">(Max. 10)</span></b></td>
+        
+        <td rowspan="3"><b><center><strong>" . round($iat_score, 2) . "</strong></center></b></td>
+    </tr>
+    <tr>
+        <td>Points obtained in Odd Semester 
+          <span class="right-align">(Max. 5)</span></td>
+        <td>" . round($iat_odd_score, 2) . "</td>
+    </tr>
+    <tr>
+        <td>Points obtained in Even Semester 
+          <span class="right-align">(Max. 5)</span></td>
+        <td>" . round($iat_even_score, 2) . "</td>
+    </tr>
+
+    <!-- Row 2: End Sem -->
+    <tr>
+        <td rowspan="3">2</td>
+        <td colspan="2"><b>Percentage of Pass in End Semester Examinations 
+          <span class="right-align">(Max. 20)</span></b></td>
+        <td rowspan="3"><b><center><strong>" . round($sem_score, 2) . "</strong></center></b></td>
+    </tr>
+    <tr>
+        <td>
+          Points obtained in Odd Semester 
+          <span class="right-align">(Max. 10)</span>
+        </td>
+
+        <td>" . round($sem_odd_score, 2) . "</td>
+    </tr>
+    <tr>
+        <td>Points obtained in Even Semester 
+          <span class="right-align">(Max. 10)</span>
+        </td>
+        <td>" . round($sem_even_score, 2) . "</td>
+    </tr>
+
+    <!-- Row 3: Feedback -->
+    <tr>
+        <td rowspan="3">3</td>
+        <td colspan="2"><b>Student Feedback 
+          <span class="right-align">(Max. 15)</span></b></td>
+        <td rowspan="3"><b><center><strong>" . round($feed_score, 2) . "</strong></center></b></td>
+    </tr>
+    <tr>
+        <td>Points obtained in Odd Semester 
+          <span class="right-align">(Max. 7.5)</span></td>
+        <td>" . round($feed_odd_score, 2) . "</td>
+    </tr>
+    <tr>
+        <td>Points obtained in Even Semester 
+          <span class="right-align">(Max. 7.5)</span></td>
+        <td>" . round($feed_even_score, 2) . "</td>
+    </tr>
+
+    <!-- Row 4: Online Courses -->
+     <tr>
+        <td rowspan="2">4</td>
+        <td colspan="2"><b>Online certification courses 
+          <span class="right-align">(Max. 25)</span><br></b>Two courses per year (mandatory)</td>
+        <td rowspan="2"><b><center><strong>" . round($online_score, 2) . "</strong></center></b></td>
+    </tr>
+    <tr> 
+        <td>
+          Points obtained during the assessment period
+        </td>  <td>" . round($online_score, 2) . "</td>
+    </tr>
+
+    <!-- Row 5: Membership -->
+     <tr>
+        <td>5</td>
+        <td><b> Membership in Professional Bodies <br>[IEEE/ACM/ASME/other International/ National
+          level Professional Societies]</b>
+          <span class="right-align">(Max. 25)</span><br></td>
+          <td>" . round($mem_score, 2) . "</td>
+        <td><b><center><strong>" . round($mem_score, 2) . "</strong></center></b></td>
+    </tr>
+    <!--Row 6: TLP-->
+    <tr>
+        <td rowspan="3">6</td>
+        <td colspan="2"><b>Innovations in Teaching and Learning process: preparation of E Learning<span class="right-align">(Max. 25)</span><br>
+          content/Assessment Tools in the form of MCQs; Rubrics, etc.,<br>
+          /Manuals/Monogram/Charts etc., 
+          </b></td>
+        <td rowspan="3"><b><center><strong>" . round($tlp_score, 2) . "</strong></center></b></td>
+    </tr>
+    <tr>
+        <td>
+          Points obtained in Odd Semester 
+          <span class="right-align">(Max. 12.5)</span>
+        </td>
+
+        <td>" . round($tlp_odd_score, 2) . "</td>
+    </tr>
+    <tr>
+        <td>Points obtained in Even Semester 
+          <span class="right-align">(Max. 12.5)</span>
+        </td>
+        <td>" . round($tlp_even_score, 2) . "</td>
+    </tr>
+    <!---TOTAL-->
+    <tr>
+      <td></td>
+      <td><center><b>TOTAL (OUT OF 100)</b></center></td>
+      <td colspan="2"><center><strong>" . round($partA, 2) . "</strong></center></td>
+    </tr>
+</table>
